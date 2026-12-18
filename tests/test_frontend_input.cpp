@@ -994,3 +994,138 @@ TEST_CASE("diagram focus moves only within 45 degrees of the D-pad direction, an
   CHECK_EQ(rnf_diagram_focus_next(xs.data(), ys.data(), nullptr, nullptr, names.size(), int(names.size()), 1, 0), -1);
   CHECK_EQ(rnf_diagram_focus_next(nullptr, ys.data(), nullptr, nullptr, names.size(), 0, 1, 0), -1);
 }
+
+// The TAITO Paddle & Trackball (frontend/src/paddle.cpp): its 5-byte report, the speeds kept as input settings,
+// the dial's dead zone.
+TEST_CASE("paddle: report, frame and speeds") {
+  const char* layout = R"({"name":"fbneo:dial","recordBytes":7,"buttons":[{"id":"p1.b1","byte":3,"bit":0},{"id":"p1.coin","byte":3,"bit":1},{"id":"p1.start","byte":3,"bit":2}],"axes":[{"id":"p1.axis.x","byte":5,"relative":true,"deadzone":0.2}]})";
+  REQUIRE(rnf_input_set_layout_json(layout) == RN_OK);
+  rn_input* in = rn_input_new();
+  REQUIRE(in);
+  REQUIRE(rn_input_set_layout_json(in, layout) == RN_OK);
+  REQUIRE(rn_input_bind(in, "pd:paddle", "p1.axis.x") == RN_OK);
+  REQUIRE(rn_input_bind(in, "pd:b29", "p1.b1") == RN_OK);
+  REQUIRE(rn_input_bind(in, "pd:b24", "p1.start") == RN_OK);
+  CHECK(rnf_paddle_is_device(0x0ae4, 0x0701));
+  CHECK_FALSE(rnf_paddle_is_device(0x0ae4, 0x0700));
+  CHECK(rnf_paddle_is_device_name("TAITO USB Paddle & Trackball Controller"));
+  CHECK_FALSE(rnf_paddle_is_device_name("USB Receiver"));
+
+  rnf_paddle* p = rnf_paddle_new();
+  auto axis = [&](uint64_t frame) {
+    rnf_paddle_frame(p, in);
+    rn_input_record r{};
+    rn_input_sample_record(in, frame, &r);
+    return int16_t(r.bytes[5] | r.bytes[6] << 8) / 32767.0;
+  };
+  auto bit = [&](uint64_t frame, int b) {
+    rn_input_record r{};
+    rn_input_sample_record(in, frame, &r);
+    return (r.bytes[3] >> b) & 1;
+  };
+  // Left purple (usage 0x1D: byte 0 bit 7) and the paddle 10 counts to the right (the wheel -10).
+  const uint8_t press[5] = {0x80, 0, 0, 0, uint8_t(int8_t(-10))};
+  CHECK(rnf_paddle_report(p, in, press, 5));
+  CHECK_EQ(bit(1, 0), 1);
+  const double half = axis(2);  // 10 / 20 = 0.5 past the dead zone 0.2: 0.6
+  CHECK(std::fabs(half - 0.6) < 0.01);
+  CHECK_EQ(axis(3), 0.0);       // the motion is used once
+  // Light blue (usage 0x18: bit 2) with a report id 0 in front; purple released.
+  const uint8_t start[6] = {0, 0x04, 0, 0, 0, 0};
+  CHECK(rnf_paddle_report(p, in, start, 6));
+  CHECK_EQ(bit(4, 0), 0);
+  CHECK_EQ(bit(4, 2), 1);
+  const uint8_t bad[3] = {0, 0, 0};
+  CHECK_FALSE(rnf_paddle_report(p, in, bad, 3));
+  // The speed is an input setting saved with the bindings: twice as fast, and it survives save / load.
+  REQUIRE(rn_input_set_setting(in, RNF_PADDLE_SPEED, 2.0) == RN_OK);
+  char* saved = rn_input_save_json(in);
+  REQUIRE(saved);
+  rn_input* again = rn_input_new();
+  REQUIRE(rn_input_set_layout_json(again, layout) == RN_OK);
+  REQUIRE(rn_input_load_json(again, saved) == RN_OK);
+  CHECK_EQ(rn_input_get_setting(again, RNF_PADDLE_SPEED, 1), 2.0);
+  CHECK_EQ(rn_input_get_setting(again, RNF_PADDLE_BALL_SPEED, 1), 1.0);
+  rn_string_free(saved);
+  rn_input_free(again);
+  rnf_paddle_motion(p, 5, 0, 0);  // 5 * 2 / 20 = 0.5 -> 0.2 + 0.8 * 0.5 = 0.6 (at speed 1: 0.4)
+  CHECK(std::fabs(axis(5) - 0.6) < 0.01);
+  // Release: buttons up, nothing pending.
+  rnf_paddle_motion(p, 50, 0, 0);
+  const uint8_t white[5] = {uint8_t(1u << (26 - 22)), 0, 0, 0, 0};  // white (usage 26) held
+  REQUIRE(rnf_paddle_report(p, nullptr, white, 5));
+  rnf_paddle_release(p, in);
+  CHECK_EQ(bit(6, 2), 0);
+  CHECK_EQ(axis(7), 0.0);
+  // Still held after the release (the Quick Menu it opened releases): the next report is no new press.
+  CHECK_EQ(rnf_paddle_buttons(p), 1u << (26 - 22));
+  REQUIRE(rnf_paddle_report(p, nullptr, white, 5));
+  CHECK_EQ(rnf_paddle_buttons(p), 1u << (26 - 22));
+  // The slider: nine steps of sqrt 2 around 1.
+  CHECK_EQ(rnf_paddle_speed_from_slider(0.5f), 1.0);
+  CHECK_EQ(rnf_paddle_speed_from_slider(0.f), 0.25);
+  CHECK_EQ(rnf_paddle_speed_from_slider(1.f), 4.0);
+  CHECK_EQ(rnf_paddle_speed_slider(2.0), 0.75f);
+  CHECK_EQ(rnf_paddle_speed_slider(1.0), 0.5f);
+  // Names for the binding lists.
+  char* name = rnf_input_display_name(RNF_KEYBOARD_MACOS, "pd:b23", nullptr);
+  CHECK_EQ(std::string(name), "Paddle Pink Button");
+  rnf_string_free(name);
+  // The menus: a step 17 of the paddle's counts (right +); the rest carries over. The trackball is the pointer.
+  rnf_paddle_release(p, nullptr);
+  rnf_paddle_motion(p, 42, 0, 0);
+  CHECK(rnf_paddle_menu_steps(p) == 2);  // 2.47: two, 0.47 left
+  rnf_paddle_motion(p, 9, 0, 0);
+  CHECK(rnf_paddle_menu_steps(p) == 1);  // 0.47 + 0.53
+  rnf_paddle_release(p, nullptr);
+  rnf_paddle_motion(p, -34, -68, 7);
+  CHECK(rnf_paddle_menu_steps(p) == -2);
+  int bx = 0, by = 0;
+  rnf_paddle_take_ball(p, &bx, &by);
+  CHECK((bx == -68 && by == 7));
+  rnf_paddle_take_ball(p, &bx, &by);
+  CHECK((bx == 0 && by == 0));
+  rnf_paddle_motion(p, -16, 0, 0);
+  CHECK(rnf_paddle_menu_steps(p) == 0);  // not a step yet
+  rnf_paddle_release(p, nullptr);
+  rnf_paddle_motion(p, -2, 0, 0);
+  CHECK(rnf_paddle_menu_steps(p) == 0);  // the part turned before the release is gone
+  // A layout with the dial's count axis: the turn goes there in the port's units (185 a count at speed 1, the
+  // fraction kept for the next frame), the axis has no speed from the paddle; the frontend lists no action for it.
+  {
+    const char* counted = R"({"name":"fbneo:dial","recordBytes":9,"buttons":[{"id":"p1.b1","byte":3,"bit":0}],"axes":[{"id":"p1.axis.x","byte":5,"relative":true,"deadzone":0.2},{"id":"p1.axis.x.count","byte":7}]})";
+    REQUIRE(rnf_input_set_layout_json(counted) == RN_OK);
+    for (size_t i = 0; i < rnf_input_action_count(); ++i) {
+      rnf_action_info a{};
+      REQUIRE(rnf_input_action_get(i, &a));
+      CHECK(std::strstr(a.id, ".count") == nullptr);
+    }
+    rn_input* c = rn_input_new();
+    REQUIRE(rn_input_set_layout_json(c, counted) == RN_OK);
+    REQUIRE(rn_input_bind(c, "pd:paddle", "p1.axis.x") == RN_OK);
+    rnf_paddle_release(p, c);
+    auto frame = [&](int counts) {
+      rnf_paddle_motion(p, counts, 0, 0);
+      rnf_paddle_frame(p, c);
+      rn_input_record r{};
+      rn_input_sample_record(c, 0, &r);
+      return std::make_pair(int16_t(r.bytes[5] | r.bytes[6] << 8), int16_t(r.bytes[7] | r.bytes[8] << 8));
+    };
+    auto f = frame(10);
+    CHECK_EQ(f.first, 0);
+    CHECK_EQ(f.second, 1850);
+    REQUIRE(rn_input_set_setting(c, RNF_PADDLE_SPEED, 0.2) == RN_OK);
+    CHECK_EQ(frame(1).second, 37);
+    rnf_paddle_release(p, c);
+    REQUIRE(rn_input_set_setting(c, RNF_PADDLE_SPEED, 1.0 / 370) == RN_OK);  // half a unit a count
+    CHECK_EQ(frame(1).second, 0);
+    CHECK_EQ(frame(1).second, 1);  // the two halves
+    rnf_paddle_release(p, c);
+    CHECK_EQ(frame(-200).second, -100);
+    rn_input_free(c);
+    REQUIRE(rnf_input_set_layout_json(layout) == RN_OK);
+  }
+  rnf_paddle_free(p);
+  rn_input_free(in);
+  rnf_input_set_layout_json(nullptr);
+}

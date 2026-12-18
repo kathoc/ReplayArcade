@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <map>
 #include <mutex>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -43,6 +44,9 @@ class InputPipeline {
   Status setButtonTurbo(const std::string& button, uint32_t period, uint32_t duty);
   void setSocd(Socd s);
   Status setAnalogThreshold(float t);               // 0 < t < 1
+  // A frontend's device setting kept with the bindings (a paddle's speed); finite values only.
+  Status setSetting(const std::string& key, double value);
+  double setting(const std::string& key, double fallback) const;
 
   void setPressed(const std::string& physical, bool pressed);
   // Analog stick: virtual digital ids "<stick>.left/.right/.up/.down" (y > 0 = up) and analog
@@ -71,6 +75,7 @@ class InputPipeline {
 
   mutable std::mutex m_;
   InputLayout layout_ = InputLayout::nes();
+  std::set<std::string> countAxes_;  // layout_'s count axes (kCountAxisSuffix)
   std::multimap<std::string, std::string> bind_;     // physical -> action
   std::map<std::string, uint64_t> pressed_;          // physical -> press sequence number
   std::map<std::string, float> analog_;              // analog source -> value
@@ -79,6 +84,7 @@ class InputPipeline {
   std::map<std::string, Timing> buttonTurbo_;        // button id -> its own turbo timing
   Socd socd_ = Socd::Neutral;
   float threshold_ = 0.5f;
+  std::map<std::string, double> settings_;           // setSetting: saved as "settings" when any
   std::map<std::string, uint64_t> latched_;          // game/turbo actions pressed since the last sample
   uint32_t hkEdges_ = 0;
   std::map<std::string, uint64_t> turboStart_;       // turbo action -> frame its phase started

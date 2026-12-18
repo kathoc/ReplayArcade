@@ -213,14 +213,20 @@ final class InputManager {
             _ = rn_input_set_layout_json(handle, nil)
             loadConfig()
             notifyConfigChanged()
+            DispatchQueue.main.async { [weak self] in self?.updateMouseCapture() }   // the NES pads: the mouse back
             return
         }
         layoutActive = true
+        readDeadzones(json)
         _ = rn_input_set_layout_json(handle, json)
         var saved = [false, false]
         for k in 0..<2 {
             _ = rn_input_set_layout_json(profiles[k], json)
-            let text = try? String(contentsOf: kindURL(k), encoding: .utf8)
+            var text = try? String(contentsOf: kindURL(k), encoding: .utf8)
+            // Saved before a device came (the paddle, 2026-12-18): its defaults join (as the desktop's InputRouter).
+            if let t = text, let more = rnf_input_add_device_defaults(t, InputCatalog.keyboardScheme, Int32(k)) {
+                text = rnfString(more)
+            }
             saved[k] = text.map { rn_input_load_json(profiles[k], $0) == RN_OK } ?? false
             if !saved[k] {
                 _ = rn_input_load_json(profiles[k], rnfString(rnf_input_default_config_json_for_kind(InputCatalog.keyboardScheme, Int32(k))))
@@ -240,6 +246,7 @@ final class InputManager {
         rebuildRuntime()
         refreshBindingState()
         notifyConfigChanged()
+        DispatchQueue.main.async { [weak self] in self?.updateMouseCapture() }   // a game with a dial takes the mouse
     }
 
     // MARK: per-controller kind and button layout (docs/plans/2026-11-21-apple-controller-kind-family.md)
@@ -464,6 +471,103 @@ final class InputManager {
         return menuIDs.contains(id)
     }
 
+    // MARK: the mouse (Mac: MouseInput; docs/plans/2026-12-18-mac-mouse-paddle.md)
+
+    #if os(macOS)
+    private lazy var mouse: MouseInput = {
+        let m = MouseInput()
+        m.input = self
+        m.onPaddleChange = { [weak self] in self?.notifyConfigChanged() }   // Controls shows its page
+        return m
+    }()
+
+    /// The TAITO Paddle & Trackball is plugged in (Settings › Controls › Paddle & Trackball).
+    var paddleConnected: Bool { mouse.paddleConnected }
+    /// The core's paddle state, read on the emulation thread (made with `mouse` on the main thread).
+    private var paddle: OpaquePointer { mouse.paddle }
+    #else
+    private lazy var gcPaddle: PaddleGCMouse = {
+        let p = PaddleGCMouse()
+        p.input = self
+        p.onChange = { [weak self] in self?.notifyConfigChanged() }
+        return p
+    }()
+    var paddleConnected: Bool { gcPaddle.connected }
+    private var paddle: OpaquePointer { gcPaddle.paddle }
+
+    /// Main thread: a game plays, not behind the menu (the controller's values go to it).
+    func updatePaddleLive() {
+        navLock.lock(); let nav = navOn; navLock.unlock()
+        gcPaddle.live = layoutActive && !nav
+    }
+    #endif
+
+    /// The paddle controller (main thread): its button pressed while Controls waits for one. True when taken.
+    func capturePaddleButton(_ id: String) -> Bool {
+        guard let capture = captureHandler else { return false }
+        captureHandler = nil
+        capture(id)
+        return true
+    }
+
+    /// The game's bindings use the mouse (an ms: id bound to a game action: another core's analog controls).
+    private var mouseGame: Bool {
+        layoutActive && runtimeConfig.bindings.contains { $0.input.hasPrefix("ms:") && !$0.action.hasPrefix("hk.") }
+    }
+
+    /// Main thread: the mouse belongs to the game while it plays one that uses it, not behind a menu.
+    func updateMouseCapture() {
+        #if os(macOS)
+        navLock.lock(); let nav = navOn; navLock.unlock()
+        let active = NSApplication.shared.isActive, game = mouseGame
+        mouse.setCaptured(active && !nav && game)
+        mouse.setPaddleLive(active && !nav && layoutActive)
+        #else
+        updatePaddleLive()
+        #endif
+    }
+
+    /// The layout's dead zones (its axes' "deadzone": a dial's, FBNeo's 6400 / 32767; a stick's) that the mouse
+    /// starts past, as the desktop's InputRouter (dialDeadzone_, stickDeadzone_). Set by useLayout.
+    private var dialDeadzone: Float = 0, stickDeadzone: Float = 0
+
+    /// A value past a dead zone: any motion at all moves the game (the desktop's pastDeadzone).
+    private static func pastDeadzone(_ v: Float, _ dz: Float) -> Float {
+        if v == 0 { return 0 }
+        return (dz + (1 - dz) * min(1, abs(v))) * (v < 0 ? -1 : 1)
+    }
+
+    /// MouseInput: the stick (position) and the lever (the wheel) of a mouse game.
+    func setMouseAxes(x: Float, y: Float, lever: Float) {
+        rn_input_set_axis_value(handle, "ms:x", Self.pastDeadzone(x, stickDeadzone))
+        rn_input_set_axis_value(handle, "ms:y", Self.pastDeadzone(y, stickDeadzone))
+        rn_input_set_axis_value(handle, "ms:wheel", Self.pastDeadzone(lever, stickDeadzone))
+    }
+
+    /// Emulation thread, before a frame's input is sampled: a dial / trackball's motion since the last frame.
+    /// Without the dead zone FBNeo ignored a hand's slow turn (below a fifth of the scale: the trackball barely
+    /// moved Arkanoid's paddle, the paddle not at all, 2026-12-18).
+    func beginMouseFrame() {
+        rnf_paddle_frame(paddle, handle)
+        #if os(macOS)
+        guard mouse.captured else { return }
+        let (dx, dy) = mouse.takeMotion()
+        rn_input_set_axis_value(handle, "ms:dx", Self.pastDeadzone(dx, dialDeadzone))
+        rn_input_set_axis_value(handle, "ms:dy", Self.pastDeadzone(dy, dialDeadzone))
+        #endif
+    }
+
+    private func readDeadzones(_ json: String?) {
+        dialDeadzone = 0; stickDeadzone = 0
+        guard let json, let data = json.data(using: .utf8),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let axes = root["axes"] as? [[String: Any]] else { return }
+        for a in axes {
+            let dz = Float((a["deadzone"] as? Double) ?? 0)
+            if (a["relative"] as? Bool) ?? false { dialDeadzone = max(dialDeadzone, dz) } else { stickDeadzone = max(stickDeadzone, dz) }
+        }
+    }
+
     // MARK: navigation mode
 
     /// Main thread: the Quick Menu or the library appeared / went away. Entering releases what
@@ -474,6 +578,7 @@ final class InputManager {
         navOn = on
         navLock.unlock()
         guard changed else { return }
+        updateMouseCapture()
         if on {
             rn_input_release_prefix(handle, "gc")
             rn_input_release_prefix(handle, "kb:")
@@ -918,6 +1023,26 @@ final class InputManager {
         persist()
     }
 
+    /// A device setting kept with the bindings (the paddle's speeds: RNF_PADDLE_SPEED ...).
+    func setInputSetting(_ key: String, _ value: Double) {
+        _ = rn_input_set_setting(edit, key, value)
+        persist()
+    }
+
+    /// Settings › Controls › Paddle & Trackball › Buttons: `physical` (a "pd:" button) does `action` alone; a
+    /// paddle button does one thing (it leaves the other game actions it had).
+    func bindPaddleButton(_ physical: String, to action: String) {
+        var saved = ""
+        if let t = rn_input_save_json(edit) { saved = String(cString: t); rn_string_free(t) }
+        if let c = InputCatalog.parse(saved) {
+            for b in c.bindings where b.input == physical && b.action != action {   // a button does one thing
+                _ = rn_input_unbind(edit, b.input, b.action)
+            }
+        }
+        _ = rn_input_bind(edit, physical, action)
+        persist()
+    }
+
     // MARK: latency bookkeeping
 
     /// `at`: the event's own timestamp (seconds on the host clock: NSEvent.timestamp, GameController
@@ -980,9 +1105,14 @@ final class InputManager {
             guard let self else { return ev }
             return self.handleKey(ev)
         }
+        _ = mouse   // made on the main thread: it watches for the paddle controller from the start
         NotificationCenter.default.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
             guard let self else { return }
             rn_input_release_prefix(self.handle, "kb:")
+            self.updateMouseCapture()   // another app has the pointer
+        }
+        NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.updateMouseCapture()
         }
     }
 
@@ -1065,6 +1195,9 @@ final class InputManager {
     // MARK: game controllers
 
     func startControllers() {
+        #if os(iOS)
+        _ = gcPaddle   // made on the main thread: it watches for the paddle controller from the start
+        #endif
         // Controller input keeps working while another app (e.g. OBS) is frontmost. The keyboard
         // stays foreground-only (local event monitor).
         GCController.shouldMonitorBackgroundEvents = true

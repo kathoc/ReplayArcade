@@ -36,6 +36,9 @@ Status InputPipeline::setLayout(const InputLayout& layout) {
   RN_TRY(layout.validate());
   std::lock_guard<std::mutex> g(m_);
   layout_ = layout;
+  countAxes_.clear();
+  for (const auto& a : layout_.axes)
+    if (isCountAxis(a.id)) countAxes_.insert(a.id);
   for (auto it = bind_.begin(); it != bind_.end();) it = knownAction(it->second) ? std::next(it) : bind_.erase(it);
   for (auto it = buttonTurbo_.begin(); it != buttonTurbo_.end();) it = knownAction(it->first) ? std::next(it) : buttonTurbo_.erase(it);
   latched_.clear();
@@ -101,6 +104,19 @@ Status InputPipeline::setButtonTurbo(const std::string& button, uint32_t period,
 void InputPipeline::setSocd(Socd s) {
   std::lock_guard<std::mutex> g(m_);
   socd_ = s;
+}
+
+Status InputPipeline::setSetting(const std::string& key, double value) {
+  if (key.empty() || !std::isfinite(value)) return Error(Err::InvalidArg, "bad input setting");
+  std::lock_guard<std::mutex> g(m_);
+  settings_[key] = value;
+  return Status::Ok();
+}
+
+double InputPipeline::setting(const std::string& key, double fallback) const {
+  std::lock_guard<std::mutex> g(m_);
+  auto it = settings_.find(key);
+  return it == settings_.end() ? fallback : it->second;
 }
 
 Status InputPipeline::setAnalogThreshold(float t) {
@@ -181,8 +197,11 @@ bool InputPipeline::actionHeld(const std::string& action, uint64_t* lastSeq) con
 // Sum of the analog sources bound to the axis action (a digital input bound to it counts 1).
 float InputPipeline::axisValue(const std::string& action) const {
   float v = 0;
+  const bool counted = countAxes_.count(action + kCountAxisSuffix) != 0;
   for (auto& kv : bind_) {
     if (kv.second != action) continue;
+    // A source giving counts (a paddle) feeds this axis's count axis instead, when the layout has one.
+    if (counted && analog_.count(kv.first + kCountAxisSuffix)) continue;
     auto a = analog_.find(kv.first);
     if (a != analog_.end()) v += a->second;
     else if (pressed_.count(kv.first)) v += 1.f;
@@ -228,7 +247,19 @@ void InputPipeline::sampleRecord(uint64_t frame, InputRecord& out) {
     }
   }
   for (const auto& a : layout_.axes) {
-    int16_t v = int16_t(std::lround(axisValue(a.id) * 32767.f));
+    int16_t v = 0;
+    if (isCountAxis(a.id)) {  // the counts of the sources bound to its axis, as they are (the core's units)
+      const std::string axis = a.id.substr(0, a.id.size() - std::char_traits<char>::length(kCountAxisSuffix));
+      double sum = 0;
+      for (auto& kv : bind_) {
+        if (kv.second != axis) continue;
+        auto c = analog_.find(kv.first + kCountAxisSuffix);
+        if (c != analog_.end()) sum += c->second;
+      }
+      v = int16_t(std::clamp(std::lround(sum), -32768L, 32767L));
+    } else {
+      v = int16_t(std::lround(axisValue(a.id) * 32767.f));
+    }
     out.setByte(a.byte, uint8_t(uint16_t(v) & 0xFF));
     out.setByte(a.byte + 1u, uint8_t(uint16_t(v) >> 8));
   }
@@ -284,6 +315,11 @@ std::string InputPipeline::toJson() const {
   }
   j.set("socd", socdName(socd_));
   j.set("analogThreshold", double(threshold_));
+  if (!settings_.empty()) {  // only when set, so configurations without it read back unchanged
+    Json s = Json::object();
+    for (auto& kv : settings_) s.set(kv.first, kv.second);
+    j.set("settings", s);
+  }
   return j.dump();
 }
 
@@ -316,12 +352,17 @@ Status InputPipeline::fromJson(const std::string& text) {
   if (!s.empty() && s != "last_wins" && s != "allow" && s != "neutral") return Error(Err::InvalidArg, "bad socd policy");
   double th = j["analogThreshold"].asDouble(0.5);
   if (!(th > 0 && th < 1)) return Error(Err::InvalidArg, "bad analog threshold");
+  std::map<std::string, double> settings;
+  if (j["settings"].isObject())
+    for (auto& kv : j["settings"].members())
+      if (kv.second.isNumber() && std::isfinite(kv.second.asDouble())) settings[kv.first] = kv.second.asDouble();
   bind_ = std::move(nb);
   period_ = uint32_t(period);
   duty_ = uint32_t(duty);
   buttonTurbo_ = std::move(bt);
   socd_ = so;
   threshold_ = float(th);
+  settings_ = std::move(settings);
   return Status::Ok();
 }
 

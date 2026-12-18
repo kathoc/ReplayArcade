@@ -300,6 +300,26 @@ Pairs defaults(rnf_keyboard_scheme scheme = RNF_KEYBOARD_MACOS, bool stick = fal
         else if (b.label == "Brake") out.emplace_back("ms:wheel.down", b.id);
       }
     }
+    // The TAITO Paddle & Trackball (pd:, frontend/src/paddle.cpp; the user's choice on the Mac, 2026-12-18): the
+    // paddle and the trackball turn player 1's dial / trackball; the two purple buttons are button 1, pink the
+    // coin, light blue the start, white the Quick Menu (2026-12-18, on the Legion Tab: the controller alone
+    // plays, the menus included - InputRouter: the paddle moves the selection, right purple confirms, left
+    // purple goes back).
+    out.emplace_back("pd:b26", "hk.menu");
+    for (auto& a : activeLayout.axes) {
+      if (a.id[1] != '1' || !a.relative) continue;
+      if (a.id == "p1.axis.x") { out.emplace_back("pd:paddle", a.id); out.emplace_back("pd:ball.x", a.id); }
+      else if (a.id == "p1.axis.y") out.emplace_back("pd:ball.y", a.id);
+    }
+    if (fire.count(0)) {
+      std::vector<Fire> list = fire[0];
+      std::stable_sort(list.begin(), list.end());
+      if (!list.empty()) { out.emplace_back("pd:b29", list[0].id); out.emplace_back("pd:b30", list[0].id); }
+    }
+    for (auto& b : activeLayout.buttons) {
+      if (b.id == "p1.coin") out.emplace_back("pd:b23", b.id);
+      else if (b.id == "p1.start") out.emplace_back("pd:b24", b.id);
+    }
     for (auto& [slot, list] : fire) {
       std::stable_sort(list.begin(), list.end());
       const std::string pre = "gc" + std::to_string(slot) + ":";
@@ -524,6 +544,18 @@ std::string displayName(rnf_keyboard_scheme scheme, const std::string& id) {
     for (auto& m : kMouse)
       if (id == m.id) return tr(m.text);
   }
+  if (hasPrefix(id, "pd:")) {  // the TAITO Paddle & Trackball (frontend/src/paddle.cpp)
+    static const struct { const char* id; const char* text; } kPaddle[] = {
+        {"pd:paddle", RNF_L("Paddle")}, {"pd:ball.x", RNF_L("Trackball Left / Right")},
+        {"pd:ball.y", RNF_L("Trackball Up / Down")}, {"pd:b29", RNF_L("Paddle Left Purple Button")},
+        {"pd:b23", RNF_L("Paddle Pink Button")}, {"pd:b26", RNF_L("Paddle White Button")},
+        {"pd:b24", RNF_L("Paddle Light Blue Button")}, {"pd:b30", RNF_L("Paddle Right Purple Button")},
+    };
+    for (auto& m : kPaddle)
+      if (id == m.id) return tr(m.text);
+    long long usage = 0;
+    if (hasPrefix(id, "pd:b") && parseInt(id.substr(4), usage)) return trf(RNF_L("Paddle Button %@"), {argI(usage)});
+  }
   size_t colon = id.find(':');
   if (hasPrefix(id, "gc") && colon != std::string::npos) {
     long long slot = 0;
@@ -688,6 +720,7 @@ std::string shortLabel(const std::string& action, int slot) {
 }  // namespace
 
 namespace rnf { const rn::InputLayout& activeInputLayout() { return activeLayout; } }
+namespace rnf { void setPaddleDeadzone(float dz); }  // paddle.cpp
 
 // ------------------------------------------------------------------ config
 struct rnf_input_config {
@@ -696,6 +729,7 @@ struct rnf_input_config {
   int turboPeriod = 2, turboDuty = 1;
   std::string socd = "neutral";
   double analogThreshold = 0.5;
+  std::map<std::string, double> settings;  // rn_input_set_setting
 };
 
 extern "C" {
@@ -704,6 +738,10 @@ rn_status rnf_input_set_layout_json(const char* json) {
   RNF_GUARD_BEGIN
   rn::InputLayout next = rn::InputLayout::nes();
   if (json && !rn::InputLayout::fromJson(json, next).ok()) return fail(RN_ERR_INVALID_ARG, "invalid input layout");
+  // A dial's count axis is no action of its own: a paddle's counts reach it through its axis's binding
+  // (InputPipeline, rnf_paddle_frame) - nothing to list, bind or show.
+  next.axes.erase(std::remove_if(next.axes.begin(), next.axes.end(), [](const rn::InputLayout::Axis& a) { return rn::isCountAxis(a.id); }),
+                  next.axes.end());
   std::vector<OwnedAction> owned;
   if (!next.isNes()) {
     for (auto& b : next.buttons) {
@@ -714,6 +752,12 @@ rn_status rnf_input_set_layout_json(const char* json) {
     for (auto& a : next.axes) owned.push_back({a.id, a.label, actionGroup(a.id)});
   }
   activeLayout = std::move(next);
+  {
+    float dial = 0;  // the paddle starts past the dials' dead zone (paddle.cpp)
+    for (auto& a : activeLayout.axes)
+      if (a.relative) dial = std::max(dial, a.deadzone);
+    rnf::setPaddleDeadzone(dial);
+  }
   layoutActions = std::move(owned);
   catalog.clear();
   for (auto& a : layoutActions) catalog.push_back({a.id.c_str(), a.label.c_str(), false, a.group});
@@ -850,11 +894,27 @@ char* rnf_input_add_device_defaults(const char* config_json, rnf_keyboard_scheme
   rn::Json bindings = root["bindings"];
   auto game = [](const std::string& action) { return action.compare(0, 3, "hk.") != 0; };
   bool added = false;
-  for (const char* prefix : {"kb:", "ms:"}) {
+  for (const char* prefix : {"kb:", "ms:", "pd:"}) {
     bool any = false;
     for (const rn::Json& e : bindings.items())
       any = any || (hasPrefix(e["input"].asString(), prefix) && game(e["action"].asString()));
-    if (any) continue;
+    if (any) {
+      // The paddle controller's hotkeys (white: the Quick Menu) come to a profile saved before them - on a
+      // button the profile leaves free only (a button the user gave a game action keeps it).
+      if (std::strcmp(prefix, "pd:") != 0) continue;
+      for (auto& p : defaults(scheme, stick != 0)) {
+        if (!hasPrefix(p.first, prefix) || game(p.second)) continue;
+        bool used = false;
+        for (const rn::Json& e : bindings.items()) used = used || e["input"].asString() == p.first;
+        if (used) continue;
+        rn::Json e = rn::Json::object();
+        e.set("action", p.second);
+        e.set("input", p.first);
+        bindings.push(e);
+        added = true;
+      }
+      continue;
+    }
     for (auto& p : defaults(scheme, stick != 0)) {
       if (!hasPrefix(p.first, prefix) || !game(p.second)) continue;
       rn::Json e = rn::Json::object();
@@ -906,6 +966,9 @@ rn_status rnf_input_config_parse(const char* json, rnf_input_config** out) {
   const rn::Json& at = root["analogThreshold"];
   if (at.isNumber()) c->analogThreshold = at.asDouble();
   else if (at.isBool()) c->analogThreshold = at.asBool() ? 1 : 0;
+  if (root["settings"].isObject())
+    for (auto& kv : root["settings"].members())
+      if (kv.second.isNumber()) c->settings[kv.first] = kv.second.asDouble();
   *out = c.release();
   return RN_OK;
   RNF_GUARD_END(RN_ERR_INTERNAL)
@@ -929,6 +992,11 @@ int rnf_input_config_button_turbo(const rnf_input_config* c, const char* id, int
 }
 const char* rnf_input_config_socd(const rnf_input_config* c) { return c ? c->socd.c_str() : "neutral"; }
 double rnf_input_config_analog_threshold(const rnf_input_config* c) { return c ? c->analogThreshold : 0.5; }
+double rnf_input_config_setting(const rnf_input_config* c, const char* key, double fallback) {
+  if (!c || !key) return fallback;
+  auto it = c->settings.find(key);
+  return it == c->settings.end() ? fallback : it->second;
+}
 
 void rnf_input_controller_layout_migration(const rnf_binding* bindings, size_t count, rnf_list** unbind,
                                            rnf_list** bind) {
